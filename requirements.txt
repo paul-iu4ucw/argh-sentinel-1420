@@ -1,0 +1,5 @@
+numpy
+requests
+pyrtlsdr
+# pyrtlsdr usa ancora pkg_resources, rimosso dalle versioni recenti di setuptools
+setuptools<81

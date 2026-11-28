@@ -1,0 +1,12 @@
+# Contiene la chiave API e le coordinate della stazione
+argh.env
+
+venv/
+.venv/
+__pycache__/
+*.pyc
+
+# Dati prodotti dallo script
+*.jsonl
+state.json
+argh_rfi/

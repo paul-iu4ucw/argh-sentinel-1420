@@ -1,0 +1,546 @@
+#!/usr/bin/env python3
+"""
+A.R.G.H. - Stazione di monitoraggio RFI a 1420 MHz
+==================================================
+
+Script di acquisizione per Raspberry Pi + RTL-SDR.
+
+Cosa fa:
+  1. Scansiona in continuo la banda 1396-1432 MHz con l'RTL-SDR
+     (passi da 2,4 MHz, guadagno fisso, bias-tee per l'LNA).
+  2. Per ogni passo calcola lo spettro di potenza mediato e la kurtosi
+     spettrale; stima il rumore di fondo e marca i canali interferiti.
+  3. Ogni 30 minuti riassume i dati in un rapporto (occupazione della
+     banda protetta, finestra H I, rumore di fondo, eventi, indice di
+     qualita' 0-100) e lo invia via API a argh.space.
+  4. Se l'invio fallisce, il rapporto viene messo in coda su disco e
+     ritrasmesso al ciclo successivo. Ogni rapporto e' salvato anche
+     in locale (JSON Lines).
+
+Installazione su Raspberry Pi OS (Bookworm):
+  sudo apt install rtl-sdr librtlsdr-dev python3-numpy python3-requests
+  pip install --break-system-packages pyrtlsdr
+  # impedire al driver DVB di occupare la chiavetta:
+  echo 'blacklist dvb_usb_rtl28xxu' | sudo tee /etc/modprobe.d/rtl-sdr.conf
+  sudo reboot
+
+Uso:
+  python3 argh_rfi_monitor.py                 # funzionamento normale
+  python3 argh_rfi_monitor.py --once          # un solo ciclo, poi esce
+  python3 argh_rfi_monitor.py --simulate --once --no-send   # prova senza hardware
+
+Configurazione: variabili d'ambiente (consigliato, vedi servizio systemd
+in fondo al file) oppure modificando la sezione CONFIG qui sotto.
+
+L'endpoint API e il formato esatto del payload vanno concordati con il
+backend di argh.space: qui sono una proposta.
+"""
+
+import argparse
+import json
+import logging
+import math
+import os
+import signal
+import socket
+import sys
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+
+import numpy as np
+
+try:
+    import requests
+except ImportError:  # l'invio verra' disattivato
+    requests = None
+
+# ---------------------------------------------------------------------------
+# CONFIG
+# ---------------------------------------------------------------------------
+CONFIG = {
+    # Identita' della stazione
+    "station_id": os.getenv("ARGH_STATION_ID", "argh-rfi-01"),
+    "latitude": float(os.getenv("ARGH_LAT", "0.0")),
+    "longitude": float(os.getenv("ARGH_LON", "0.0")),
+    "altitude_m": float(os.getenv("ARGH_ALT", "0.0")),
+    "antenna": os.getenv("ARGH_ANTENNA", "COCO 8 el. verticale"),
+
+    # API argh.space (da concordare con il backend)
+    "api_url": os.getenv("ARGH_API_URL", "https://argh.space/api/v1/rfi/reports"),
+    "api_key": os.getenv("ARGH_API_KEY", ""),
+    "api_timeout_s": 20,
+
+    # Periodo di rapporto
+    "report_interval_s": int(os.getenv("ARGH_REPORT_INTERVAL", "1800")),  # 30 minuti
+
+    # Banda
+    "scan_start_mhz": 1396.0,
+    "scan_stop_mhz": 1432.0,
+    "protected_lo_mhz": 1400.0,   # banda protetta ITU RR 5.340
+    "protected_hi_mhz": 1427.0,
+    "hi_line_mhz": 1420.405751,   # riga H I
+    "hi_window_khz": 1000.0,      # finestra +-500 kHz attorno alla riga
+
+    # SDR
+    "sample_rate": 2.4e6,
+    "gain_db": float(os.getenv("ARGH_GAIN", "40.2")),  # guadagno fisso, AGC off
+    "ppm": int(os.getenv("ARGH_PPM", "0")),
+    "bias_tee": os.getenv("ARGH_BIAS_TEE", "1") == "1",
+    "fft_size": 1024,             # risoluzione ~2,34 kHz
+    "n_frames": 64,               # FFT mediate per passo (anche per la kurtosi)
+    "usable_fraction": 0.80,      # parte centrale dello spettro usata per passo
+    "dc_notch_bins": 4,           # bin scartati attorno al picco DC
+
+    # Rilevamento
+    "floor_window_bins": 151,     # mediana mobile per il rumore di fondo
+    "k_sigma": 5.0,               # soglia = fondo + k * sigma robusta
+    "min_excess_db": 3.0,         # eccesso minimo sul fondo
+    "sk_sigma": 3.0,              # soglia della kurtosi spettrale
+
+    # File locali
+    "data_dir": Path(os.getenv("ARGH_DATA_DIR", str(Path.home() / "argh_rfi"))),
+}
+
+log = logging.getLogger("argh_rfi")
+_stop = False
+
+
+def _handle_stop(signum, frame):
+    global _stop
+    _stop = True
+    log.info("Arresto richiesto (segnale %s)", signum)
+
+
+# ---------------------------------------------------------------------------
+# Sorgenti di campioni
+# ---------------------------------------------------------------------------
+class RtlSource:
+    """Lettura campioni IQ dall'RTL-SDR tramite pyrtlsdr."""
+
+    def __init__(self, cfg):
+        from rtlsdr import RtlSdr  # import qui: non serve in simulazione
+        self.sdr = RtlSdr()
+        self.sdr.sample_rate = cfg["sample_rate"]
+        if cfg["ppm"]:
+            self.sdr.freq_correction = cfg["ppm"]
+        self.sdr.gain = cfg["gain_db"]          # disattiva anche l'AGC del tuner
+        try:
+            self.sdr.set_agc_mode(False)
+        except Exception:
+            pass
+        if cfg["bias_tee"]:
+            try:
+                self.sdr.set_bias_tee(True)
+                log.info("Bias-tee attivato (alimentazione LNA)")
+            except Exception as e:
+                log.warning("Bias-tee non disponibile: %s (usa 'rtl_biast -b 1')", e)
+        self.gain = self.sdr.gain
+
+    def read(self, center_hz, n_samples):
+        self.sdr.center_freq = center_hz
+        self.sdr.read_samples(16384)            # scarta campioni di assestamento
+        return self.sdr.read_samples(n_samples)
+
+    def close(self):
+        try:
+            self.sdr.close()
+        except Exception:
+            pass
+
+
+class SimSource:
+    """Sorgente simulata per provare lo script senza hardware."""
+
+    def __init__(self, cfg, seed=None):
+        self.fs = cfg["sample_rate"]
+        self.rng = np.random.default_rng(seed)
+        self.gain = cfg["gain_db"]
+        # portanti fittizie: (freq Hz, ampiezza, duty cycle)
+        self.carriers = [(1410.2e6, 0.05, 1.0), (1420.9e6, 0.02, 0.3), (1429.5e6, 0.3, 1.0)]
+
+    def read(self, center_hz, n_samples):
+        t = np.arange(n_samples) / self.fs
+        x = (self.rng.standard_normal(n_samples) + 1j * self.rng.standard_normal(n_samples)) * 0.01
+        for f, a, duty in self.carriers:
+            off = f - center_hz
+            if abs(off) < self.fs / 2 and self.rng.random() < duty:
+                x += a * np.exp(2j * np.pi * off * t)
+        # impulsi tipo radar
+        if self.rng.random() < 0.2:
+            idx = self.rng.integers(0, n_samples - 200, 5)
+            for i in idx:
+                x[i:i + 200] += 0.5 * np.exp(2j * np.pi * 0.1 * np.arange(200))
+        return x
+
+    def close(self):
+        pass
+
+
+# ---------------------------------------------------------------------------
+# Elaborazione
+# ---------------------------------------------------------------------------
+def scan_plan(cfg):
+    """Frequenze centrali dei passi, in modo che le parti utili si affianchino."""
+    usable = cfg["sample_rate"] * cfg["usable_fraction"]
+    start = cfg["scan_start_mhz"] * 1e6
+    stop = cfg["scan_stop_mhz"] * 1e6
+    centers = []
+    f = start + usable / 2
+    while f - usable / 2 < stop:
+        centers.append(f)
+        f += usable
+    return centers
+
+
+def step_spectrum(iq, cfg):
+    """Spettro mediato (dB rel.) e kurtosi spettrale per un passo."""
+    n, m = cfg["fft_size"], cfg["n_frames"]
+    iq = iq[: n * m] - np.mean(iq[: n * m])      # toglie la componente DC
+    frames = iq.reshape(m, n) * np.hanning(n)
+    p = np.abs(np.fft.fftshift(np.fft.fft(frames, axis=1), axes=1)) ** 2
+    s1 = p.sum(axis=0)
+    s2 = (p ** 2).sum(axis=0)
+    psd = s1 / m
+    sk = (m + 1) / (m - 1) * (m * s2 / np.maximum(s1 ** 2, 1e-30) - 1)
+    return 10 * np.log10(np.maximum(psd, 1e-20)), sk
+
+
+def running_median(x, w):
+    """Mediana mobile semplice (w dispari)."""
+    h = w // 2
+    xp = np.pad(x, h, mode="reflect")
+    win = np.lib.stride_tricks.sliding_window_view(xp, w)
+    return np.median(win, axis=1)
+
+
+def sweep(source, cfg):
+    """Una scansione completa: restituisce frequenze, potenze, flag RFI e flag impulsivi."""
+    n, m = cfg["fft_size"], cfg["n_frames"]
+    fs = cfg["sample_rate"]
+    keep = int(n * cfg["usable_fraction"] / 2)
+    mid = n // 2
+    sel = np.r_[mid - keep:mid - cfg["dc_notch_bins"], mid + cfg["dc_notch_bins"] + 1:mid + keep]
+    freqs, power, sks = [], [], []
+    for fc in scan_plan(cfg):
+        if _stop:
+            break
+        iq = source.read(fc, n * m + n)
+        p_db, sk = step_spectrum(iq, cfg)
+        f_bins = fc + (np.arange(n) - mid) * fs / n
+        freqs.append(f_bins[sel])
+        power.append(p_db[sel])
+        sks.append(sk[sel])
+    if not freqs:
+        return None
+    f = np.concatenate(freqs)
+    p = np.concatenate(power)
+    sk = np.concatenate(sks)
+    order = np.argsort(f)
+    f, p, sk = f[order], p[order], sk[order]
+    lim = (f >= cfg["scan_start_mhz"] * 1e6) & (f <= cfg["scan_stop_mhz"] * 1e6)
+    f, p, sk = f[lim], p[lim], sk[lim]
+
+    # rumore di fondo robusto e soglia
+    floor = running_median(p, cfg["floor_window_bins"])
+    resid = p - floor
+    sigma = 1.4826 * np.median(np.abs(resid - np.median(resid)))
+    thr = np.maximum(cfg["k_sigma"] * sigma, cfg["min_excess_db"])
+    rfi = resid > thr
+    # kurtosi spettrale: per rumore gaussiano SK ~ 1 con deviazione ~ 2/sqrt(M).
+    # SK > 1 = segnale intermittente/impulsivo (radar); SK < 1 = portante continua.
+    sk_dev = cfg["sk_sigma"] * 2.0 / math.sqrt(m)
+    impulsive = (sk - 1.0) > sk_dev
+    return {"f": f, "p": p, "floor": floor, "excess": resid, "rfi": rfi, "imp": impulsive}
+
+
+def find_events(s):
+    """Raggruppa i canali RFI contigui in eventi (per una singola scansione)."""
+    ev = []
+    idx = np.flatnonzero(s["rfi"])
+    if idx.size == 0:
+        return ev
+    groups = np.split(idx, np.flatnonzero(np.diff(idx) > 2) + 1)
+    for g in groups:
+        k = g[np.argmax(s["excess"][g])]
+        ev.append({
+            "freq_mhz": round(float(s["f"][k]) / 1e6, 4),
+            "bw_khz": round(float(s["f"][g[-1]] - s["f"][g[0]]) / 1e3 + 2.34, 1),
+            "excess_db": round(float(s["excess"][k]), 1),
+            "impulsive": bool(s["imp"][g].mean() > 0.5),
+        })
+    return ev
+
+
+class Accumulator:
+    """Accumula le scansioni di un periodo di rapporto."""
+
+    def __init__(self):
+        self.start = datetime.now(timezone.utc)
+        self.n = 0
+        self.f = None
+        self.rfi_count = None
+        self.imp_count = None
+        self.max_excess = None
+        self.floor_med = []
+        self.events = []
+
+    def add(self, s):
+        if self.f is None or len(self.f) != len(s["f"]):
+            self.f = s["f"]
+            self.rfi_count = np.zeros(len(s["f"]))
+            self.imp_count = np.zeros(len(s["f"]))
+            self.max_excess = np.full(len(s["f"]), -np.inf)
+        self.n += 1
+        self.rfi_count += s["rfi"]
+        self.imp_count += s["imp"] & s["rfi"]
+        self.max_excess = np.maximum(self.max_excess, np.where(s["rfi"], s["excess"], -np.inf))
+        self.floor_med.append(s["floor"])
+        self.events.extend(find_events(s))
+
+
+def quality_index(occ_band, occ_hi, noise_rise_db):
+    """
+    Indice di qualita' del sito 0-100 (proposta):
+      - parte da 100
+      - meno 2 punti per ogni % di occupazione della banda protetta
+      - meno 3 punti per ogni % di occupazione della finestra H I
+      - meno 4 punti per ogni dB di rumore di fondo sopra il riferimento (oltre 0,5 dB)
+    """
+    q = 100.0 - 2.0 * occ_band - 3.0 * occ_hi - 4.0 * max(0.0, noise_rise_db - 0.5)
+    return max(0.0, min(100.0, q))
+
+
+def quality_class(q):
+    return "A" if q >= 90 else "B" if q >= 75 else "C" if q >= 50 else "D"
+
+
+def build_report(acc, cfg, state, gain):
+    f = acc.f
+    occ = acc.rfi_count / max(acc.n, 1) * 100.0          # % del tempo per canale
+    band = (f >= cfg["protected_lo_mhz"] * 1e6) & (f <= cfg["protected_hi_mhz"] * 1e6)
+    hw = cfg["hi_window_khz"] * 1e3 / 2
+    hi = np.abs(f - cfg["hi_line_mhz"] * 1e6) <= hw
+    adj = ~band
+
+    floor_all = np.median(np.vstack(acc.floor_med), axis=0)
+    floor_band = float(np.median(floor_all[band]))
+
+    # riferimento del rumore: minimo mobile degli ultimi 7 giorni (salvato su disco)
+    hist = [h for h in state.get("floor_hist", []) if time.time() - h[0] < 7 * 86400]
+    hist.append([time.time(), floor_band])
+    state["floor_hist"] = hist
+    baseline = min(h[1] for h in hist)
+    noise_rise = floor_band - baseline
+
+    occ_band = float(occ[band].mean())
+    occ_hi = float(occ[hi].mean())
+    q = quality_index(occ_band, occ_hi, noise_rise)
+
+    # segnali principali: canali con occupazione piu' alta (uno per gruppo di 50 kHz)
+    top = []
+    order = np.argsort(-occ)
+    used = []
+    for k in order:
+        if occ[k] <= 0 or len(top) >= 5:
+            break
+        near = np.abs(f - f[k]) < 25e3
+        peak = np.flatnonzero(near)[np.argmax(acc.max_excess[near])]
+        if any(abs(f[k] - u) < 50e3 or abs(f[peak] - u) < 50e3 for u in used):
+            continue
+        used.append(f[peak])
+        top.append({
+            "freq_mhz": round(float(f[peak]) / 1e6, 4),
+            "occupancy_pct": round(float(occ[k]), 1),
+            "max_excess_db": round(float(acc.max_excess[peak]), 1),
+            "in_protected_band": bool(band[k]),
+        })
+
+    ev_band = [e for e in acc.events
+               if cfg["protected_lo_mhz"] <= e["freq_mhz"] <= cfg["protected_hi_mhz"]]
+    max_exc_band = acc.max_excess[band]
+    max_exc_band = float(max_exc_band.max()) if np.isfinite(max_exc_band).any() else 0.0
+    max_exc_adj = acc.max_excess[adj]
+    max_exc_adj = float(max_exc_adj.max()) if np.isfinite(max_exc_adj).any() else 0.0
+    imp_frac = float(acc.imp_count[band].sum() / max(acc.rfi_count[band].sum(), 1) * 100)
+
+    return {
+        "schema": "argh.rfi.report/1",
+        "station_id": cfg["station_id"],
+        "location": {"lat": cfg["latitude"], "lon": cfg["longitude"], "alt_m": cfg["altitude_m"]},
+        "period_start": acc.start.isoformat(timespec="seconds"),
+        "period_end": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "sweeps": acc.n,
+        "band_mhz": [cfg["protected_lo_mhz"], cfg["protected_hi_mhz"]],
+        "metrics": {
+            "quality_index": round(q, 1),
+            "quality_class": quality_class(q),
+            "occupancy_protected_pct": round(occ_band, 3),
+            "occupancy_hi_window_pct": round(occ_hi, 3),
+            "occupancy_adjacent_pct": round(float(occ[adj].mean()), 3),
+            "noise_floor_dbfs": round(floor_band, 2),
+            "noise_rise_db": round(noise_rise, 2),
+            "rfi_events_protected": len(ev_band),
+            "impulsive_pct": round(imp_frac, 1),
+            "max_excess_protected_db": round(max_exc_band, 1),
+            "max_excess_adjacent_db": round(max_exc_adj, 1),
+        },
+        "top_signals": top,
+        "config": {
+            "sdr": "rtl-sdr",
+            "gain_db": gain,
+            "resolution_khz": round(cfg["sample_rate"] / cfg["fft_size"] / 1e3, 2),
+            "antenna": cfg["antenna"],
+            "threshold_k_sigma": cfg["k_sigma"],
+        },
+        "host": host_health(),
+    }
+
+
+def host_health():
+    h = {"hostname": socket.gethostname()}
+    try:
+        h["cpu_temp_c"] = round(int(Path("/sys/class/thermal/thermal_zone0/temp").read_text()) / 1000, 1)
+    except Exception:
+        pass
+    try:
+        h["uptime_h"] = round(float(Path("/proc/uptime").read_text().split()[0]) / 3600, 1)
+    except Exception:
+        pass
+    return h
+
+
+# ---------------------------------------------------------------------------
+# Invio e salvataggio
+# ---------------------------------------------------------------------------
+def post_report(report, cfg):
+    if requests is None:
+        log.error("Modulo 'requests' non installato")
+        return False
+    headers = {"Content-Type": "application/json"}
+    if cfg["api_key"]:
+        headers["Authorization"] = "Bearer " + cfg["api_key"]
+    try:
+        r = requests.post(cfg["api_url"], json=report, headers=headers, timeout=cfg["api_timeout_s"])
+        if 200 <= r.status_code < 300:
+            return True
+        log.warning("API ha risposto %s: %s", r.status_code, r.text[:200])
+    except Exception as e:
+        log.warning("Invio fallito: %s", e)
+    return False
+
+
+def deliver(report, cfg, send=True):
+    d = cfg["data_dir"]
+    d.mkdir(parents=True, exist_ok=True)
+    with open(d / "reports.jsonl", "a") as fh:
+        fh.write(json.dumps(report) + "\n")
+    if not send:
+        return
+    queue = d / "queue.jsonl"
+    pending = []
+    if queue.exists():
+        pending = [json.loads(line) for line in queue.read_text().splitlines() if line.strip()]
+    pending.append(report)
+    left = []
+    for rep in pending:
+        if left or not post_report(rep, cfg):
+            left.append(rep)              # mantiene l'ordine: si ferma al primo errore
+    if left:
+        queue.write_text("".join(json.dumps(r) + "\n" for r in left[-500:]))
+        log.warning("%d rapporti in coda per il prossimo tentativo", len(left))
+    elif queue.exists():
+        queue.unlink()
+    log.info("Inviati %d rapporti", len(pending) - len(left))
+
+
+def load_state(cfg):
+    p = cfg["data_dir"] / "state.json"
+    try:
+        return json.loads(p.read_text())
+    except Exception:
+        return {}
+
+
+def save_state(cfg, state):
+    cfg["data_dir"].mkdir(parents=True, exist_ok=True)
+    (cfg["data_dir"] / "state.json").write_text(json.dumps(state))
+
+
+# ---------------------------------------------------------------------------
+# Main
+# ---------------------------------------------------------------------------
+def main():
+    ap = argparse.ArgumentParser(description="A.R.G.H. monitor RFI 1420 MHz")
+    ap.add_argument("--once", action="store_true", help="un solo periodo di rapporto, poi esce")
+    ap.add_argument("--simulate", action="store_true", help="dati simulati, senza RTL-SDR")
+    ap.add_argument("--no-send", action="store_true", help="non inviare all'API, salva solo in locale")
+    ap.add_argument("--interval", type=int, help="periodo di rapporto in secondi (default 1800)")
+    ap.add_argument("-v", "--verbose", action="store_true")
+    a = ap.parse_args()
+
+    logging.basicConfig(level=logging.DEBUG if a.verbose else logging.INFO,
+                        format="%(asctime)s %(levelname)s %(message)s")
+    signal.signal(signal.SIGTERM, _handle_stop)
+    signal.signal(signal.SIGINT, _handle_stop)
+    cfg = dict(CONFIG)
+    if a.interval:
+        cfg["report_interval_s"] = a.interval
+
+    source = SimSource(cfg, seed=1) if a.simulate else RtlSource(cfg)
+    log.info("Stazione %s, %d passi per scansione, rapporto ogni %d s",
+             cfg["station_id"], len(scan_plan(cfg)), cfg["report_interval_s"])
+    state = load_state(cfg)
+    try:
+        while not _stop:
+            acc = Accumulator()
+            t_end = time.time() + cfg["report_interval_s"]
+            while time.time() < t_end and not _stop:
+                s = sweep(source, cfg)
+                if s is not None:
+                    acc.add(s)
+                    log.debug("scansione %d: %d canali RFI", acc.n, int(s["rfi"].sum()))
+                if a.simulate and acc.n >= 5 and a.once:
+                    break
+            if acc.n == 0:
+                continue
+            report = build_report(acc, cfg, state, source.gain)
+            save_state(cfg, state)
+            m = report["metrics"]
+            log.info("Qualita' %s (%s) | occ. banda %.2f%% | occ. H I %.2f%% | fondo %.1f dBFS",
+                     m["quality_index"], m["quality_class"], m["occupancy_protected_pct"],
+                     m["occupancy_hi_window_pct"], m["noise_floor_dbfs"])
+            deliver(report, cfg, send=not a.no_send)
+            if a.once:
+                print(json.dumps(report, indent=2))
+                break
+    finally:
+        source.close()
+
+
+if __name__ == "__main__":
+    main()
+
+# ---------------------------------------------------------------------------
+# Servizio systemd (avvio automatico al boot)
+# Salvare come /etc/systemd/system/argh-rfi.service, poi:
+#   sudo systemctl daemon-reload && sudo systemctl enable --now argh-rfi
+#
+# [Unit]
+# Description=A.R.G.H. RFI monitor 1420 MHz
+# After=network-online.target
+# Wants=network-online.target
+#
+# [Service]
+# User=pi
+# Environment=ARGH_STATION_ID=argh-rfi-01
+# Environment=ARGH_LAT=44.0000
+# Environment=ARGH_LON=11.0000
+# Environment=ARGH_API_KEY=inserire-la-chiave
+# ExecStart=/usr/bin/python3 /home/pi/argh_rfi_monitor.py
+# Restart=always
+# RestartSec=30
+#
+# [Install]
+# WantedBy=multi-user.target
+# ---------------------------------------------------------------------------

@@ -1,0 +1,19 @@
+# Modello del servizio systemd. install.sh adatta utente e percorsi.
+# Destinazione: /etc/systemd/system/argh-rfi.service
+[Unit]
+Description=A.R.G.H. monitor RFI 1420 MHz
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=admin
+WorkingDirectory=/home/admin/argh-rfi
+EnvironmentFile=/home/admin/argh-rfi/argh.env
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/home/admin/argh-rfi/venv/bin/python argh_rfi_monitor.py
+Restart=always
+RestartSec=30
+
+[Install]
+WantedBy=multi-user.target
